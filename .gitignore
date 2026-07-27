@@ -1,0 +1,12 @@
+.claude/
+__pycache__/
+*.pyc
+venv/
+.venv/
+env/
+dist/
+build/
+*.egg-info/
+*.srt
+*.wav
+*.spec
