@@ -300,11 +300,16 @@ class MainFrame(wx.Frame):
                 self.txt_token.SetValue(saved_token)
                 self.chk_recordar_token.SetValue(True)
 
+        if prefs.get("use_diarization"):
+            self.chk_diarizacion.SetValue(True)
+        self._apply_diarizacion_state()
+
     def _save_preferences(self):
         prefs = {
             "model_size": MODEL_CHOICES[self.choice_model.GetSelection()][1],
             "language": LANGUAGE_CHOICES[self.choice_lang.GetSelection()][1],
             "output_dir": self.output_dir,
+            "use_diarization": self.chk_diarizacion.GetValue(),
         }
         cfg.save_preferences(prefs)
 
@@ -359,6 +364,9 @@ class MainFrame(wx.Frame):
                 self.txt_output.SetValue(self.output_dir)
 
     def on_toggle_diarizacion(self, event):
+        self._apply_diarizacion_state()
+
+    def _apply_diarizacion_state(self):
         activo = self.chk_diarizacion.GetValue()
         self.txt_token.Enable(activo)
         self.lbl_token.Enable(activo)
@@ -473,8 +481,12 @@ class MainFrame(wx.Frame):
             speakers_to_include = dlg.get_selected_speakers()
             dlg.Destroy()
         elif len(speakers) == 1:
+            # Un unico hablante: no hay nada que distinguir, asi que se
+            # incluye completo sin agregar la etiqueta [SPEAKER_XX].
+            speakers_to_include = {speakers[0]}
             self._append_log(
-                f"Se detectó un solo hablante ({speakers[0]}); se incluye completo."
+                f"Se detectó un solo hablante ({speakers[0]}); se incluye "
+                "completo, sin etiquetas."
             )
 
         try:
@@ -500,7 +512,10 @@ class MainFrame(wx.Frame):
     def on_cancelar(self, event):
         if self.worker_thread and self.worker_thread.is_alive():
             self.cancel_event.set()
-            self.SetStatusText("Cancelando...")
+            self.SetStatusText(
+                "Cancelando... (puede tardar unos segundos, hasta que "
+                "termine la etapa actual)"
+            )
             self.btn_cancelar.Enable(False)
 
     def on_salir(self, event):
@@ -516,7 +531,22 @@ class MainFrame(wx.Frame):
             if respuesta != wx.YES:
                 return
             self.cancel_event.set()
+            self.SetStatusText("Cancelando y cerrando...")
+            self.Disable()
+            # El hilo en segundo plano puede tardar en notar la cancelacion
+            # (por ejemplo, en medio de la transcripcion con Whisper). Si
+            # destruimos la ventana ya mismo, ese hilo puede seguir
+            # llamando wx.CallAfter sobre controles que ya no existen. En
+            # vez de eso, esperamos a que termine y recien ahi cerramos.
+            event.Veto()
+            threading.Thread(target=self._wait_for_worker_then_close, daemon=True).start()
+            return
         self.Destroy()
+
+    def _wait_for_worker_then_close(self):
+        if self.worker_thread:
+            self.worker_thread.join()
+        wx.CallAfter(self.Destroy)
 
     def on_acerca_de(self, event):
         info = wx.adv.AboutDialogInfo()

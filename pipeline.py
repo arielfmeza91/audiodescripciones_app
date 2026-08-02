@@ -14,6 +14,7 @@ respondiendo (importante para lectores de pantalla como NVDA).
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
@@ -64,6 +65,19 @@ class AudioDescriptionPipeline:
         if self.cancel_event.is_set():
             raise ProcessCancelled()
 
+    @staticmethod
+    def _select_device() -> str:
+        """Usa GPU (CUDA) automaticamente si esta disponible; si no, CPU."""
+        try:
+            import torch
+        except ImportError:
+            return "cpu"
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    @staticmethod
+    def _device_label(device: str) -> str:
+        return "GPU (CUDA)" if device == "cuda" else "CPU"
+
     def _status(self, msg: str) -> None:
         self.on_status(msg)
 
@@ -86,16 +100,32 @@ class AudioDescriptionPipeline:
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
         try:
-            result = subprocess.run(cmd, **kwargs)
+            process = subprocess.Popen(cmd, **kwargs)
         except FileNotFoundError:
             raise RuntimeError(
                 "No se encontró ffmpeg. Instálalo y agrégalo al PATH del "
                 "sistema antes de generar subtítulos."
             )
-        if result.returncode != 0:
+
+        # A diferencia de subprocess.run(), sondeamos el proceso en vez de
+        # bloquear por completo: si el usuario cancela mientras ffmpeg
+        # todavia esta corriendo, lo terminamos de inmediato en vez de
+        # esperar a que termine por su cuenta.
+        while process.poll() is None:
+            if self.cancel_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                raise ProcessCancelled()
+            time.sleep(0.2)
+
+        _, stderr = process.communicate()
+        if process.returncode != 0:
             raise RuntimeError(
                 "ffmpeg no pudo procesar el archivo de entrada:\n"
-                + result.stderr.decode(errors="ignore")
+                + stderr.decode(errors="ignore")
             )
         return wav_path
 
@@ -140,8 +170,14 @@ class AudioDescriptionPipeline:
                 "pyannote/speaker-diarization-3.1",
                 use_auth_token=self.hf_token,
             )
+
+        device = self._select_device()
+        if device == "cuda":
+            import torch
+            diar_pipeline.to(torch.device("cuda"))
+
         self._check_cancel()
-        self._status("Detectando hablantes en el audio...")
+        self._status(f"Detectando hablantes en el audio ({self._device_label(device)})...")
         audio_input = self._load_waveform_dict(wav_path)
         result = diar_pipeline(audio_input)
 
@@ -156,13 +192,45 @@ class AudioDescriptionPipeline:
         return segments
 
     def _run_transcription(self, wav_path: str) -> list:
-        self._status(f"Cargando modelo Whisper ({self.model_size})...")
+        device = self._select_device()
+        self._status(
+            f"Cargando modelo Whisper ({self.model_size}, {self._device_label(device)})..."
+        )
         import whisper
+        import whisper.transcribe as whisper_transcribe_module
+        import tqdm as tqdm_module
 
-        model = whisper.load_model(self.model_size)
+        model = whisper.load_model(self.model_size, device=device)
         self._check_cancel()
         self._status("Transcribiendo audio...")
-        result = model.transcribe(wav_path, language=self.language, verbose=False)
+
+        pipeline = self
+        progress_start = 55 if self.use_diarization else 20
+        progress_end = 90
+
+        class _ProgressReportingTqdm(tqdm_module.tqdm):
+            """
+            whisper.transcribe() reporta su avance internamente con una
+            barra tqdm (parametro verbose=False). Interceptandola podemos
+            traducir ese avance por segmento a la barra de progreso de la
+            interfaz, y de paso revisar la cancelacion mientras la
+            transcripcion esta en curso (no solo al principio o al final).
+            """
+
+            def update(self, n=1):
+                super().update(n)
+                pipeline._check_cancel()
+                if self.total:
+                    fraction = min(1.0, self.n / self.total)
+                    pct = progress_start + fraction * (progress_end - progress_start)
+                    pipeline._progress(int(pct))
+
+        original_tqdm = whisper_transcribe_module.tqdm.tqdm
+        whisper_transcribe_module.tqdm.tqdm = _ProgressReportingTqdm
+        try:
+            result = model.transcribe(wav_path, language=self.language, verbose=False)
+        finally:
+            whisper_transcribe_module.tqdm.tqdm = original_tqdm
         return result.get("segments", [])
 
     @staticmethod
